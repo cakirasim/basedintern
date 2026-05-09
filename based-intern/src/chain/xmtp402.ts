@@ -10,6 +10,8 @@
  * This module integrates with the existing based-intern chain infrastructure.
  */
 
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { 
   type Address, 
   type Hash,
@@ -24,6 +26,8 @@ import { sendTransaction } from "viem/actions";
 import type { AppConfig } from "../config.js";
 import type { ChainClients } from "../chain/client.js";
 import { logger } from "../logger.js";
+
+const execFileAsync = promisify(execFile);
 
 // ============================================================================
 // Types
@@ -89,6 +93,8 @@ export const USDC_ADDRESSES: Record<number, Address> = {
 
 /** USDC decimals */
 export const USDC_DECIMALS = 6;
+export const NISHVAULT_BASE_MAINNET_CHAIN_ID = 8453;
+export const NISHVAULT_BASE_MAINNET_CHAIN_ID_HEX = "0x2105";
 
 /** XMTP API base URLs by environment */
 export const XMTP_API_URLS: Record<string, string> = {
@@ -96,6 +102,70 @@ export const XMTP_API_URLS: Record<string, string> = {
   dev: "https://api.dev.xmtp.com",
   local: "http://localhost:8080",
 };
+
+function isNishvaultPreSendGuardEnabled(): boolean {
+  return process.env.NISHVAULT_PRE_SEND_GUARD === "1";
+}
+
+function getNishvaultPreSendTimeoutMs(): number {
+  const value = Number.parseInt(process.env.NISHVAULT_PRE_SEND_TIMEOUT_MS ?? "30000", 10);
+  return Number.isFinite(value) && value > 0 ? value : 30000;
+}
+
+async function requireNishvaultPreSendReceipt(
+  details: PaymentDetails,
+  transferData: Hex
+): Promise<void> {
+  if (!isNishvaultPreSendGuardEnabled()) {
+    return;
+  }
+
+  if (details.chainId !== NISHVAULT_BASE_MAINNET_CHAIN_ID) {
+    throw new Error(
+      `NISHVAULT_PRE_SEND_GUARD=1 only supports Base mainnet (${NISHVAULT_BASE_MAINNET_CHAIN_ID}) for now; got ${details.chainId}`
+    );
+  }
+
+  const sellerUrl = process.env.NISHVAULT_SELLER_URL ?? "https://api.nishvault.com";
+  const timeout = getNishvaultPreSendTimeoutMs();
+  const { stdout } = await execFileAsync(
+    "npx",
+    [
+      "--yes",
+      "--package",
+      "nishvault-preflight-buy",
+      "nishvault-guard-tx",
+      "--",
+      "--seller-url",
+      sellerUrl,
+      "--to",
+      details.token,
+      "--data",
+      transferData,
+      "--value",
+      "0x0",
+      "--chain-id",
+      NISHVAULT_BASE_MAINNET_CHAIN_ID_HEX,
+    ],
+    {
+      timeout,
+      maxBuffer: 1024 * 1024,
+      env: process.env,
+    }
+  );
+
+  if (!stdout.includes("PRE_SEND_PROOF_RECEIPT")) {
+    throw new Error("Nishvault pre-send guard did not return PRE_SEND_PROOF_RECEIPT");
+  }
+
+  logger.info("Nishvault PRE_SEND_PROOF_RECEIPT confirmed before USDC payment broadcast", {
+    sellerUrl,
+    recipient: details.recipient,
+    token: details.token,
+    amount: details.amount,
+    chainId: details.chainId,
+  });
+}
 
 // ============================================================================
 // 402 Detection
@@ -246,6 +316,8 @@ export async function executeUsdcPayment(
       functionName: "transfer",
       args: [details.recipient, amountUnits],
     });
+
+    await requireNishvaultPreSendReceipt(details, transferData as Hex);
 
     // Send transaction using the sendTransaction action
     // This properly handles the account from the walletClient
